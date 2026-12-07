@@ -30,9 +30,52 @@
           cargo = rust;
           rustc = rust;
         };
-        runtimeDependencies = with pkgs; [
+        # Work around missing gVisor sidecars (NixOS/nixpkgs#596344).
+        gvisor =
+          let
+            inherit (pkgs) lib;
+            base = pkgs.gvisor;
+          in
+          if
+            lib.versionOlder base.version "20261116.0"
+            || !(base ? subPackages)
+            || lib.elem "runsc/cmd/sentry" base.subPackages
+          then
+            base
+          else
+            base.overrideAttrs (old: {
+              subPackages = old.subPackages ++ [
+                "runsc/cmd/sentry"
+                "runsc/cmd/metricserver"
+                "runsc/cmd/netgofer"
+                "runsc/checkpointgofer"
+              ];
+              postInstall = (old.postInstall or "") + ''
+                bin="$out/bin/gvisor-bin"
+                mkdir -p "$bin"
+                mv "$out/bin/sentry" "$bin/gvisor_sentry"
+                mv "$out/bin/metricserver" "$bin/runsc-metric-server"
+                mv "$out/bin/netgofer" "$bin/runsc-netgofer"
+                mv "$out/bin/checkpointgofer" "$bin/checkpointgofer"
+
+                buildSidecar() {
+                  local component="$1" name="$2"
+                  shift 2
+                  NIX_HARDENING_ENABLE= "$CC" -Os -ffreestanding -fno-stack-protector \
+                    -fno-pie -no-pie -static -nostdlib -nostartfiles "$@" \
+                    -o "$bin/$name" "runsc/$component/$component.c"
+                }
+                # The prewarmer must fit in one page.
+                buildSidecar prewarmer gvisor-sentry-prewarmer \
+                  -fno-asynchronous-unwind-tables -fno-unwind-tables \
+                  -Wl,--build-id=none,--gc-sections,-s,-n
+                buildSidecar fdparking runsc-fd-parking
+                buildSidecar procumounter gvisor-proc-umounter
+              '';
+            });
+        runtimeDependencies = [
           gvisor
-          podman
+          pkgs.podman
         ];
         guardian-cli = rustPlatform.buildRustPackage {
           pname = "guardian-cli";
